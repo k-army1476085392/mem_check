@@ -7,6 +7,8 @@
 1) 작업 집합 정리: 각 프로그램이 당장 쓰지 않는 메모리를 RAM에서 내려놓게 함 (EmptyWorkingSet)
    - 관리자 권한이 없으면 내 계정으로 실행된 프로그램만 정리됩니다.
 2) 대기 메모리(캐시) 비우기: Windows가 캐시로 잡아둔 대기 목록을 비움 (관리자 권한 필요)
+3) 강제 회수: 사용률이 기준(기본 90%)을 5초 이상 넘으면 주기와 상관없이 즉시 회수
+   (회수 후 쿨다운 동안은 반복하지 않음)
 """
 import json
 import os
@@ -188,7 +190,8 @@ def level_color(pct, base):
 
 def load_settings():
     default = {"auto": False, "interval_min": 10, "use_threshold": True,
-               "threshold": 70, "purge_standby": False, "topmost": False}
+               "threshold": 70, "purge_standby": False, "topmost": False,
+               "force": True, "force_threshold": 90, "force_cooldown_min": 3}
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             default.update(json.load(f))
@@ -202,7 +205,7 @@ class Graph(tk.Canvas):
     """최근 HISTORY초 동안의 사용률(0~100%)을 선 그래프로 표시"""
 
     def __init__(self, master, color, **kw):
-        super().__init__(master, bg=PANEL, highlightthickness=0, height=80, **kw)
+        super().__init__(master, bg=PANEL, highlightthickness=0, height=70, **kw)
         self.color = color
         self.data = deque([0.0] * HISTORY, maxlen=HISTORY)
         self.bind("<Configure>", lambda e: self.redraw())
@@ -270,8 +273,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("시스템 모니터" + (" (관리자)" if is_admin() else ""))
-        self.geometry("540x900")
-        self.minsize(440, 720)
+        self.geometry("540x980")
+        self.minsize(440, 780)
         self.configure(bg=BG)
 
         s = load_settings()
@@ -281,7 +284,13 @@ class App(tk.Tk):
         self.use_threshold = tk.BooleanVar(value=s["use_threshold"])
         self.threshold = tk.IntVar(value=s["threshold"])
         self.purge_standby = tk.BooleanVar(value=s["purge_standby"])
+        self.force = tk.BooleanVar(value=s["force"])
+        self.force_threshold = tk.IntVar(value=s["force_threshold"])
+        self.force_cooldown = tk.IntVar(value=s["force_cooldown_min"])
         self.attributes("-topmost", self.topmost.get())
+
+        self.over_since = None       # 강제 회수 기준을 처음 넘은 시각
+        self.last_force = 0.0        # 마지막 강제 회수 시각
 
         self.next_reclaim = time.time() + self.get_interval_sec()
         self.reclaiming = False
@@ -354,6 +363,28 @@ class App(tk.Tk):
         dark_check(row3, "대기 메모리(캐시)도 비우기 (관리자 권한 필요)", self.purge_standby,
                    self.on_setting_change).pack(side="left")
 
+        # 강제 회수 설정
+        tk.Frame(f, bg=GRID, height=1).pack(fill="x", pady=(8, 6))
+        row_f1 = tk.Frame(f, bg=PANEL)
+        row_f1.pack(fill="x")
+        dark_check(row_f1, "사용률이 다음 값을 넘으면 즉시 강제 회수", self.force,
+                   self.on_setting_change).pack(side="left")
+        tk.Label(row_f1, text="%", bg=PANEL, fg=TEXT, font=(FONT, 9)).pack(side="right")
+        dark_spin(row_f1, self.force_threshold, 50, 99,
+                  self.on_setting_change).pack(side="right", padx=4)
+
+        row_f2 = tk.Frame(f, bg=PANEL)
+        row_f2.pack(fill="x")
+        tk.Label(row_f2, text="    강제 회수 후 다시 하기까지 대기", bg=PANEL, fg=SUBTEXT,
+                 font=(FONT, 9)).pack(side="left")
+        tk.Label(row_f2, text="분", bg=PANEL, fg=TEXT, font=(FONT, 9)).pack(side="right")
+        dark_spin(row_f2, self.force_cooldown, 1, 60,
+                  self.on_setting_change).pack(side="right", padx=4)
+
+        self.force_lbl = tk.Label(f, text="", bg=PANEL, fg=SUBTEXT,
+                                  font=(FONT, 9), anchor="w")
+        self.force_lbl.pack(fill="x", pady=(2, 0))
+
         if IS_WIN and not is_admin():
             row4 = tk.Frame(f, bg=PANEL)
             row4.pack(fill="x", pady=(4, 0))
@@ -374,6 +405,8 @@ class App(tk.Tk):
         # Spinbox에 직접 입력한 경우에도 반영
         self.interval.trace_add("write", lambda *a: self.on_interval_change())
         self.threshold.trace_add("write", lambda *a: self.on_setting_change())
+        self.force_threshold.trace_add("write", lambda *a: self.on_setting_change())
+        self.force_cooldown.trace_add("write", lambda *a: self.on_setting_change())
 
     # ── 프로세스 패널 ──
     def build_process_panel(self, parent):
@@ -429,7 +462,10 @@ class App(tk.Tk):
                 "use_threshold": self.use_threshold.get(),
                 "threshold": self.safe_int(self.threshold, 70),
                 "purge_standby": self.purge_standby.get(),
-                "topmost": self.topmost.get()}
+                "topmost": self.topmost.get(),
+                "force": self.force.get(),
+                "force_threshold": self.safe_int(self.force_threshold, 90),
+                "force_cooldown_min": self.safe_int(self.force_cooldown, 3)}
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -448,20 +484,65 @@ class App(tk.Tk):
         self.destroy()
 
     # ── 회수 실행 ──
-    def reclaim_now(self):
+    def reclaim_now(self, tag=""):
         if self.reclaiming:
-            return
+            return False
         self.reclaiming = True
         self.now_btn.config(state="disabled", text="회수 중...")
         purge = self.purge_standby.get()
 
         def worker():
             try:
-                self.reclaim_result = reclaim_memory(purge)
+                self.reclaim_result = tag + reclaim_memory(purge)
             except Exception as e:
-                self.reclaim_result = f"회수 중 오류: {e}"
+                self.reclaim_result = f"{tag}회수 중 오류: {e}"
 
         threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def check_force_reclaim(self, mem_pct):
+        """사용률이 강제 회수 기준을 5초 이상 넘으면 즉시 회수 (쿨다운 적용)"""
+        if not self.force.get():
+            self.over_since = None
+            self.force_lbl.config(text="강제 회수 꺼짐", fg=SUBTEXT)
+            return
+
+        limit = self.safe_int(self.force_threshold, 90)
+        cooldown = max(1, self.safe_int(self.force_cooldown, 3)) * 60
+        now = time.time()
+        cool_left = self.last_force + cooldown - now
+
+        if mem_pct < limit:
+            self.over_since = None
+            if cool_left > 0:
+                m, s = divmod(int(cool_left), 60)
+                self.force_lbl.config(text=f"강제 회수 대기 중 · 다시 가능까지 {m:02d}:{s:02d}",
+                                      fg=SUBTEXT)
+            else:
+                self.force_lbl.config(text=f"감시 중 · 사용률 {limit}% 이상이면 즉시 회수",
+                                      fg=SUBTEXT)
+            return
+
+        # 기준 초과 상태
+        if self.over_since is None:
+            self.over_since = now
+        held = now - self.over_since
+
+        if cool_left > 0:
+            m, s = divmod(int(cool_left), 60)
+            self.force_lbl.config(
+                text=f"⚠ 사용률 {mem_pct:.0f}% (기준 {limit}%) · 대기 시간 {m:02d}:{s:02d} 후 재시도",
+                fg=WARN_COLOR)
+        elif held < 5:   # 순간적으로 튀는 경우는 무시
+            self.force_lbl.config(text=f"⚠ 사용률 {mem_pct:.0f}% · 기준 초과 확인 중...",
+                                  fg=WARN_COLOR)
+        elif self.reclaim_now(tag="[강제] "):
+            self.last_force = now
+            self.over_since = None
+            # 방금 회수했으니 주기 회수 타이머도 처음부터 다시
+            self.next_reclaim = now + self.get_interval_sec()
+            self.force_lbl.config(text=f"⚠ 사용률 {mem_pct:.0f}% → 강제 회수 실행",
+                                  fg=DANGER_COLOR)
 
     def update_reclaim_state(self, mem_pct):
         # 백그라운드 회수 결과 반영
@@ -470,6 +551,8 @@ class App(tk.Tk):
             self.reclaim_result = None
             self.reclaiming = False
             self.now_btn.config(state="normal", text="지금 회수")
+
+        self.check_force_reclaim(mem_pct)
 
         if not self.auto.get():
             self.countdown_lbl.config(text="자동 회수 꺼짐")
