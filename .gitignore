@@ -1,0 +1,11 @@
+# 개인 설정
+monitor_settings.json
+
+# 실행 파일 빌드 결과물
+build/
+dist/
+*.spec
+SystemMonitor.exe
+
+# 파이썬 캐시
+__pycache__/

@@ -27,7 +27,10 @@ except ImportError:
 
 UPDATE_MS = 1000          # 화면 갱신 주기 (밀리초)
 HISTORY = 60              # 그래프에 표시할 기록 개수 (초)
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "monitor_settings.json")
+# 실행 파일(.exe)로 실행할 때는 exe가 있는 폴더, 스크립트로 실행할 때는 .py가 있는 폴더
+IS_FROZEN = getattr(sys, "frozen", False)
+APP_DIR = os.path.dirname(sys.executable if IS_FROZEN else os.path.abspath(__file__))
+SETTINGS_FILE = os.path.join(APP_DIR, "monitor_settings.json")
 
 BG = "#1e1f24"
 PANEL = "#2a2c33"
@@ -532,9 +535,11 @@ class App(tk.Tk):
             pass
 
     def relaunch_as_admin(self):
-        script = os.path.abspath(__file__)
-        r = shell32.ShellExecuteW(None, "runas", sys.executable, f'"{script}"',
-                                  os.path.dirname(script), 1)
+        if IS_FROZEN:   # exe 자신을 관리자 권한으로 다시 실행
+            params = None
+        else:           # python 으로 스크립트를 다시 실행
+            params = f'"{os.path.abspath(__file__)}"'
+        r = shell32.ShellExecuteW(None, "runas", sys.executable, params, APP_DIR, 1)
         if r > 32:   # 성공 시 현재 창 닫기
             self.on_close()
 
