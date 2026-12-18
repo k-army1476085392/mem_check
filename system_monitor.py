@@ -273,8 +273,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("시스템 모니터" + (" (관리자)" if is_admin() else ""))
-        self.geometry("540x980")
-        self.minsize(440, 780)
+        self.geometry("560x720")
+        self.minsize(460, 300)
         self.configure(bg=BG)
 
         s = load_settings()
@@ -306,13 +306,12 @@ class App(tk.Tk):
                        activebackground=BG, activeforeground=TEXT,
                        font=(FONT, 9), highlightthickness=0).pack(side="right")
 
-        body = tk.Frame(self, bg=BG, padx=14)
-        body.pack(fill="both", expand=True)
+        body = self.build_scroll_area()
 
         self.cpu_card = Card(body, "CPU 사용률", CPU_COLOR)
-        self.cpu_card.pack(fill="both", expand=True, pady=(0, 10))
+        self.cpu_card.pack(fill="x", pady=(0, 10))
         self.mem_card = Card(body, "메모리 사용률", MEM_COLOR)
-        self.mem_card.pack(fill="both", expand=True, pady=(0, 10))
+        self.mem_card.pack(fill="x", pady=(0, 10))
 
         self.build_reclaim_panel(body)
         self.build_process_panel(body)
@@ -329,6 +328,66 @@ class App(tk.Tk):
         self.tick_count = 0
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(UPDATE_MS, self.tick)
+
+    # ── 스크롤 영역 ──
+    def build_scroll_area(self):
+        """세로 스크롤이 되는 영역을 만들고, 내용을 담을 프레임을 반환"""
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("Dark.Vertical.TScrollbar", background=GRID, troughcolor=BG,
+                        bordercolor=BG, arrowcolor=SUBTEXT, lightcolor=GRID,
+                        darkcolor=GRID, gripcount=0)
+        style.map("Dark.Vertical.TScrollbar", background=[("active", SUBTEXT)])
+
+        container = tk.Frame(self, bg=BG)
+        container.pack(fill="both", expand=True)
+        self.scroll_canvas = tk.Canvas(container, bg=BG, highlightthickness=0)
+        self.vsb = ttk.Scrollbar(container, orient="vertical",
+                                 command=self.scroll_canvas.yview,
+                                 style="Dark.Vertical.TScrollbar")
+        self.scroll_canvas.configure(yscrollcommand=self.vsb.set)
+        self.scroll_canvas.pack(side="left", fill="both", expand=True)
+        self.vsb_visible = False
+
+        body = tk.Frame(self.scroll_canvas, bg=BG, padx=14)
+        self.body_window = self.scroll_canvas.create_window((0, 0), window=body, anchor="nw")
+        self.body = body
+
+        body.bind("<Configure>", lambda e: self.update_scroll())
+        self.scroll_canvas.bind("<Configure>", self.on_canvas_resize)
+
+        # 마우스 휠 (Windows/macOS: MouseWheel, Linux: Button-4/5)
+        self.bind_all("<MouseWheel>", self.on_mousewheel)
+        self.bind_all("<Button-4>", lambda e: self.scroll_by(-1))
+        self.bind_all("<Button-5>", lambda e: self.scroll_by(1))
+        return body
+
+    def on_canvas_resize(self, event):
+        self.scroll_canvas.itemconfigure(self.body_window, width=event.width)
+        self.update_scroll()
+
+    def content_overflows(self):
+        return self.body.winfo_reqheight() > self.scroll_canvas.winfo_height()
+
+    def update_scroll(self):
+        """내용 높이에 맞춰 스크롤 범위를 갱신하고, 다 보이면 스크롤바를 숨김"""
+        self.scroll_canvas.configure(scrollregion=(0, 0, 0, self.body.winfo_reqheight()))
+        need = self.content_overflows()
+        if need and not self.vsb_visible:
+            self.vsb.pack(side="right", fill="y", before=self.scroll_canvas)
+            self.vsb_visible = True
+        elif not need and self.vsb_visible:
+            self.vsb.pack_forget()
+            self.vsb_visible = False
+            self.scroll_canvas.yview_moveto(0)
+
+    def scroll_by(self, units):
+        if self.content_overflows():
+            self.scroll_canvas.yview_scroll(units, "units")
+
+    def on_mousewheel(self, event):
+        if event.delta:
+            self.scroll_by(-1 * (event.delta // 120 or (1 if event.delta > 0 else -1)) * 3)
 
     # ── 메모리 회수 패널 ──
     def build_reclaim_panel(self, parent):
